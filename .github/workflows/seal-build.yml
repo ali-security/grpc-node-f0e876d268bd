@@ -1,0 +1,104 @@
+name: seal-build
+
+# grpc-node has no GitHub Actions workflow that builds or tests @grpc/grpc-js
+# (upstream CI is Kokoro: run-tests.sh / run-tests.bat on Linux, macOS and
+# Windows with Node 14 and 16). The test job mirrors that matrix and adds
+# Node 18, the runtime that packed the published tarball; the pack job packs
+# grpc-js on Node 18.16.1 (npm 9.5.1), matching the published tarball.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Mocha --grep pattern; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2025-03-26T21%3A12%3A02.639000Z@time-machines-npm.sealsecurity.io/
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: ["14", "16", "18"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          # Node 14 has no darwin-arm64 build; run it under Rosetta on macos-latest
+          architecture: ${{ (runner.os == 'macOS' && matrix.node-version == '14') && 'x64' || '' }}
+      - name: Build proto-loader (file:../proto-loader devDependency)
+        working-directory: packages/proto-loader
+        run: |
+          npm install
+          npm run compile
+      - name: Install and compile grpc-js
+        working-directory: packages/grpc-js
+        run: |
+          npm install
+          npm run pretest
+      - name: Test
+        working-directory: packages/grpc-js
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mkdir -p build/test
+            cp -r test/fixtures build/test/
+            GRPC_EXPERIMENTAL_ENABLE_OUTLIER_DETECTION=true npx mocha --require ts-node/register 'build/test/**/*.js' --grep "${{ inputs.test-filter }}"
+          else
+            npx gulp test
+          fi
+      - name: Skipped-test report
+        run: |
+          echo "Pending (skipped) tests in the run above, with the reason each is skipped:"
+          echo "- test-resolver.ts 'Should resolve a name with TXT service config': upstream it.skip (depends on a live public DNS TXT record)"
+          echo "- test-resolver.ts 'Should not resolve TXT service config if we disabled service config': upstream it.skip (depends on a live public DNS TXT record)"
+          echo "- test-resolver.ts 'Should resolve a name with multiple dots': upstream it.skip (resolves a live public DNS name)"
+          echo "- test-resolver.ts 'Should resolve a DNS name to an IPv6 address': upstream it.skip (live DNS IPv6 result not consistent, upstream TODO)"
+          echo "- test-resolver.ts 'Should resolve a DNS name to IPv4 and IPv6 addresses': upstream it.skip (live DNS result differs per OS)"
+          echo "- test-server.ts 'should continue a stream after server shutdown': upstream it.skip (nodejs/node#42713 on Node 16)"
+          echo "- test-server.ts 'Should not compress requests when the NoCompress write flag is used': upstream it.skip (feature not supported)"
+          echo "- alternative-resolver pass (test-resolver.ts only): 'Should resolve localhost properly', 'Should default to port 443', 'should not keep repeating successful resolutions' self-skip under GRPC_NODE_USE_ALTERNATIVE_RESOLVER (upstream)"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            echo "- test-idle-timer.ts 'Channel idle timer with UDS' suite (1 test): skipped on win32 — Windows runners deny UDS listen (EACCES)"
+          fi
+
+  pack:
+    name: pack (ubuntu-latest, node 18.16.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18.16.1"
+      - name: Build proto-loader (file:../proto-loader devDependency)
+        working-directory: packages/proto-loader
+        run: |
+          npm install
+          npm run compile
+      - name: Install and compile grpc-js
+        working-directory: packages/grpc-js
+        run: npm install
+      - name: Pack
+        working-directory: packages/grpc-js
+        run: |
+          npm --version
+          npm pack
+          mkdir -p "$GITHUB_WORKSPACE/seal-dist"
+          mv grpc-grpc-js-1.13.2.tgz "$GITHUB_WORKSPACE/seal-dist/grpc-js-1.13.2.tgz"
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: grpc-js-tgz
+          path: seal-dist/grpc-js-1.13.2.tgz
+          if-no-files-found: error
